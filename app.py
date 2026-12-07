@@ -174,6 +174,8 @@ if submit_button:
 # ============================================================
 
 def _connection_test():
+    import time
+    import requests
     import re
     from urllib.parse import quote_plus
 
@@ -259,5 +261,3 @@ def _connection_test():
 
 _connection_test()
 
-import time
-import requests
