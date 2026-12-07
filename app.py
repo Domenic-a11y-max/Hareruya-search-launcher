@@ -1,4 +1,4 @@
-# 晴れる屋 複数店舗 横断検索ランチャー v2
+# 晴れる屋 複数店舗 横断検索ランチャー v3（入力予測＋店舗プリセット）
 # 支店サイトの検索結果をサーバー側で取得し、価格・在庫を一覧表示する。
 # TC東京（通販）は別サイトのためリンク生成のみ。
 
@@ -10,6 +10,11 @@ from urllib.parse import urljoin
 import requests
 import streamlit as st
 from bs4 import BeautifulSoup
+
+try:
+    from streamlit_searchbox import st_searchbox
+except Exception:
+    st_searchbox = None
 
 st.set_page_config(
     page_title="晴れる屋 複数店舗 横断検索ランチャー",
@@ -138,43 +143,132 @@ def parse_products(html, base_url):
     return products, total
 
 
+
+STORE_PRESETS = {
+    "よく使う": ["秋葉原店", "千葉店"],
+    "都内": ["秋葉原店", "渋谷店", "吉祥寺店", "町田店"],
+    "関東": ["秋葉原店", "千葉店", "大宮店", "渋谷店", "吉祥寺店",
+             "町田店", "川崎店", "横浜店", "水戸店", "宇都宮店", "高崎店"],
+    "全国": list(STORES.keys()),
+    "クリア": [],
+}
+
+SCRYFALL_HEADERS = {
+    "User-Agent": "hareruya-search-launcher/1.0",
+    "Accept": "application/json",
+}
+
+
+@st.cache_data(ttl=3600, max_entries=256, show_spinner=False)
+def suggest_card_names(term):
+    """入力予測の候補を返す。(表示ラベル, 検索に使う名前) のリスト。
+
+    英語入力は Scryfall の autocomplete、日本語入力は Scryfall の
+    日本語印刷名検索を使う。候補が取れなくても入力そのままで
+    検索できるよう、先頭に必ず入力文字列自体を入れる。
+    """
+    term = (term or "").strip()
+    if len(term) < 2:
+        return []
+    options = [(f"そのまま検索: {term}", term)]
+    seen = {term.lower()}
+    try:
+        if term.isascii():
+            resp = requests.get(
+                "https://api.scryfall.com/cards/autocomplete",
+                params={"q": term},
+                headers=SCRYFALL_HEADERS,
+                timeout=10,
+            )
+            names = resp.json().get("data", []) if resp.status_code == 200 else []
+            for name in names:
+                if name.lower() not in seen:
+                    seen.add(name.lower())
+                    options.append((name, name))
+        else:
+            resp = requests.get(
+                "https://api.scryfall.com/cards/search",
+                params={
+                    "q": f'lang:ja name:"{term}"',
+                    "unique": "cards",
+                    "order": "name",
+                },
+                headers=SCRYFALL_HEADERS,
+                timeout=10,
+            )
+            cards = resp.json().get("data", []) if resp.status_code == 200 else []
+            for card in cards:
+                printed = card.get("printed_name") or ""
+                english = card.get("name") or ""
+                label = f"{printed} / {english}" if printed and english else (printed or english)
+                value = printed or english
+                if value and value.lower() not in seen:
+                    seen.add(value.lower())
+                    options.append((label, value))
+                if len(options) >= 21:
+                    break
+    except Exception:
+        pass
+    return options
+
+
 st.title("🃏 晴れる屋 複数店舗 横断検索ランチャー")
 st.write("カード名を指定して、支店の在庫・価格をこのページで一覧表示します。"
          "TC東京（通販）は別サイトのためリンクのみ生成します。")
 
-with st.form(key="search_form"):
-    st.markdown("### 🔍 検索条件")
+st.markdown("### 🔍 検索条件")
+if st_searchbox is not None:
+    card_query = st_searchbox(
+        suggest_card_names,
+        placeholder="探したいカード名を入力（例：意志の力、bowmas）",
+        label="カード名（入力すると候補が出ます）",
+        key="card_searchbox",
+    ) or ""
+else:
     card_query = st.text_input(
         "探したいカード名を入力してください（例：意志の力、bowmas）", "")
-    selected_stores = st.multiselect(
-        "調べる店舗（増やすほど時間がかかります）",
-        options=list(STORES.keys()),
-        default=DEFAULT_STORES,
-    )
 
-    st.markdown("### ⚙️ 詳細フィルター設定")
-    col_f1, col_f2, col_f3 = st.columns(3)
+if "selected_stores" not in st.session_state:
+    st.session_state["selected_stores"] = list(DEFAULT_STORES)
 
-    with col_f1:
-        st.markdown("**言語**")
-        lang_jp = st.checkbox("JP (日本語)", value=False)
-        lang_en = st.checkbox("EN (英語)", value=False)
-        lang_other = st.checkbox("OTHER", value=False)
+preset_cols = st.columns(len(STORE_PRESETS))
+for col, (preset_name, preset_stores) in zip(preset_cols, STORE_PRESETS.items()):
+    with col:
+        if st.button(preset_name, use_container_width=True):
+            st.session_state["selected_stores"] = list(preset_stores)
 
-    with col_f2:
-        st.markdown("**レアリティ**")
-        rarity_mythic = st.checkbox("神話レア", value=False)
-        rarity_rare = st.checkbox("レア", value=False)
-        rarity_uncommon = st.checkbox("アンコモン", value=False)
-        rarity_common = st.checkbox("コモン", value=False)
+selected_stores = st.multiselect(
+    "調べる店舗（増やすほど時間がかかります）",
+    options=list(STORES.keys()),
+    key="selected_stores",
+)
+if len(selected_stores) >= 20:
+    st.caption("⚠️ 店舗数が多いため、取得に時間がかかり相手サーバーへの負荷も大きくなります。")
 
-    with col_f3:
-        st.markdown("**加工・状態**")
-        foil = st.checkbox("Foilのみ", value=False)
-        normal = st.checkbox("通常のみ", value=False)
-        stock_only = st.checkbox("在庫ありのみ", value=True)
+st.markdown("### ⚙️ 詳細フィルター設定")
+col_f1, col_f2, col_f3 = st.columns(3)
 
-    submit_button = st.form_submit_button(label="在庫を調べる", type="primary")
+with col_f1:
+    st.markdown("**言語**")
+    lang_jp = st.checkbox("JP (日本語)", value=False)
+    lang_en = st.checkbox("EN (英語)", value=False)
+    lang_other = st.checkbox("OTHER", value=False)
+
+with col_f2:
+    st.markdown("**レアリティ**")
+    rarity_mythic = st.checkbox("神話レア", value=False)
+    rarity_rare = st.checkbox("レア", value=False)
+    rarity_uncommon = st.checkbox("アンコモン", value=False)
+    rarity_common = st.checkbox("コモン", value=False)
+
+with col_f3:
+    st.markdown("**加工・状態**")
+    foil = st.checkbox("Foilのみ", value=False)
+    normal = st.checkbox("通常のみ", value=False)
+    stock_only = st.checkbox("在庫ありのみ", value=True)
+
+submit_button = st.button("在庫を調べる", type="primary")
+
 
 if submit_button:
     if not card_query.strip():
