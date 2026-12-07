@@ -1,88 +1,23 @@
-import streamlit as st
+# 晴れる屋 複数店舗 横断検索ランチャー v2
+# 支店サイトの検索結果をサーバー側で取得し、価格・在庫を一覧表示する。
+# TC東京（通販）は別サイトのためリンク生成のみ。
+
+import re
+import time
 import urllib.parse
+from urllib.parse import urljoin
 
-st.set_page_config(page_title="晴れる屋 複数店舗 横断検索ランチャー", page_icon="🃏", layout="wide")
+import requests
+import streamlit as st
+from bs4 import BeautifulSoup
 
-st.title("🃏 晴れる屋 複数店舗 横断検索ランチャー")
-st.write("カード名や詳細条件を指定して、本店（通販）および全国の支店検索ページを一度に生成します。")
+st.set_page_config(
+    page_title="晴れる屋 複数店舗 横断検索ランチャー",
+    page_icon="🃏",
+    layout="wide",
+)
 
-# フォームを使ってエンターキーでの検索に対応
-with st.form(key="search_form"):
-    st.markdown("### 🔍 検索条件")
-    card_query = st.text_input("探したいカード名を入力してください（例：意志の力、bowmas）", "")
-
-    st.markdown("### ⚙️ 詳細フィルター設定")
-    col_f1, col_f2, col_f3, col_f4 = st.columns(4)
-
-    with col_f1:
-        st.markdown("**言語**")
-        lang_jp = st.checkbox("JP (日本語)", value=False)
-        lang_en = st.checkbox("EN (英語)", value=False)
-        lang_other = st.checkbox("OTHER", value=False)
-
-    with col_f2:
-        st.markdown("**レアリティ**")
-        rarity_mythic = st.checkbox("神話レア", value=False)
-        rarity_rare = st.checkbox("レア", value=False)
-        rarity_uncommon = st.checkbox("アンコモン", value=False)
-        rarity_common = st.checkbox("コモン", value=False)
-
-    with col_f3:
-        st.markdown("**加工・状態**")
-        foil = st.checkbox("Foil", value=False)
-        normal = st.checkbox("通常", value=False)
-        stock_only = st.checkbox("在庫ありのみ", value=True)
-
-    with col_f4:
-        st.markdown("**色**")
-        color_w = st.checkbox("白", value=False)
-        color_u = st.checkbox("青", value=False)
-        color_b = st.checkbox("黒", value=False)
-        color_r = st.checkbox("赤", value=False)
-        color_g = st.checkbox("緑", value=False)
-
-    submit_button = st.form_submit_button(label="全店舗の検索ページを生成する", type="primary")
-
-# 支店用のクエリパラメータを組み立てる関数
-def build_branch_query(keyword, lang_jp, lang_en, lang_other, r_mythic, r_rare, r_unc, r_com, foil, normal, stock_only, c_w, c_u, c_b, c_r, c_g):
-    params = [
-        "sort=default",
-        "order=ASC",
-        "cardId=",
-        "saleFlg="
-    ]
-    
-    if keyword:
-        params.append(f"product={urllib.parse.quote(keyword)}")
-    
-    params.extend(["category=", "cardset="])
-    
-    # 色タイプ (必要に応じたパラメータマッピング)
-    params.append("colorsType=0")
-    
-    # レアリティ
-    if r_mythic: params.append("rarity%5B%5D=4")
-    if r_rare: params.append("rarity%5B%5D=3")
-    if r_unc: params.append("rarity%5B%5D=2")
-    if r_com: params.append("rarity%5B%5D=1")
-    
-    params.append("cardtypesType=0")
-    params.append("illustrator=")
-    
-    # 言語
-    if lang_jp: params.append("language%5B%5D=1")
-    if lang_en: params.append("language%5B%5D=2")
-    if lang_other: params.append("language%5B%5D=3")
-    
-    # 在庫
-    if stock_only:
-        params.append("stock=0")
-        
-    return "&".join(params)
-
-# 店舗定義
 STORES = {
-    "TC東京": "https://www.hareruyamtg.com/ja/products/search?suggest_type=all&product=",
     "秋葉原店": "https://shops.hareruyamtg.com/akihabara/products/search/result/",
     "札幌店": "https://shops.hareruyamtg.com/sapporo/products/search/result/",
     "仙台店": "https://shops.hareruyamtg.com/sendai/products/search/result/",
@@ -115,149 +50,203 @@ STORES = {
     "福岡店": "https://shops.hareruyamtg.com/fukuoka/products/search/result/",
 }
 
+DEFAULT_STORES = ["秋葉原店", "千葉店"]
+
+
+def build_branch_query(keyword, lang_jp, lang_en, lang_other,
+                       r_mythic, r_rare, r_unc, r_com, stock_only):
+    params = ["sort=default", "order=ASC", "cardId=", "saleFlg="]
+    if keyword:
+        params.append(f"product={urllib.parse.quote(keyword)}")
+    params.extend(["category=", "cardset=", "colorsType=0"])
+    if r_mythic:
+        params.append("rarity%5B%5D=4")
+    if r_rare:
+        params.append("rarity%5B%5D=3")
+    if r_unc:
+        params.append("rarity%5B%5D=2")
+    if r_com:
+        params.append("rarity%5B%5D=1")
+    params.append("cardtypesType=0")
+    params.append("illustrator=")
+    if lang_jp:
+        params.append("language%5B%5D=1")
+    if lang_en:
+        params.append("language%5B%5D=2")
+    if lang_other:
+        params.append("language%5B%5D=3")
+    if stock_only:
+        params.append("stock=0")
+    return "&".join(params)
+
+
+@st.cache_data(ttl=600, max_entries=64, show_spinner=False)
+def fetch_html(url):
+    """検索結果HTMLを取得する。10分キャッシュして相手サーバーへの負荷を抑える。"""
+    resp = requests.get(url, timeout=20)
+    return resp.status_code, resp.text
+
+
+def parse_products(html, base_url):
+    """検索結果HTMLから商品一覧を抜き出す。
+
+    クラス名に依存せず、商品詳細リンク（/products/detail/）を起点に
+    価格と在庫を含む最小の親要素を探してテキストから抽出する。
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    products = []
+    seen = set()
+
+    for link in soup.find_all("a", href=re.compile(r"/products/detail/")):
+        href = link.get("href", "")
+        detail_url = urljoin(base_url, href)
+        if detail_url in seen:
+            continue
+
+        node = link
+        card_text = ""
+        for _ in range(8):
+            node = node.parent
+            if node is None:
+                break
+            text = node.get_text(" ", strip=True)
+            if re.search(r"[¥￥]\s*[\d,]+", text) and "NM" in text:
+                card_text = text
+                break
+        if not card_text:
+            continue
+        seen.add(detail_url)
+
+        price_m = re.search(r"[¥￥]\s*([\d,]+)", card_text)
+        stock_m = re.search(r"NM\s*[:：]\s*(\d+)", card_text)
+        lang_m = re.search(r"【(JP|EN|OTHER|[A-Z]{2})】", card_text)
+        set_m = re.search(r"\[([A-Z0-9]{2,6})\]", card_text)
+        name_m = re.search(r"《(.+?)》", card_text)
+
+        products.append({
+            "言語": lang_m.group(1) if lang_m else "",
+            "Foil": "Foil" if "【Foil】" in card_text else "",
+            "セット": set_m.group(1) if set_m else "",
+            "カード名": name_m.group(1) if name_m else card_text[:60],
+            "価格": int(price_m.group(1).replace(",", "")) if price_m else None,
+            "NM在庫": int(stock_m.group(1)) if stock_m else 0,
+            "詳細": detail_url,
+        })
+
+    total_m = re.search(r"商品数\s*[:：]\s*(\d+)", soup.get_text(" ", strip=True))
+    total = int(total_m.group(1)) if total_m else None
+    return products, total
+
+
+st.title("🃏 晴れる屋 複数店舗 横断検索ランチャー")
+st.write("カード名を指定して、支店の在庫・価格をこのページで一覧表示します。"
+         "TC東京（通販）は別サイトのためリンクのみ生成します。")
+
+with st.form(key="search_form"):
+    st.markdown("### 🔍 検索条件")
+    card_query = st.text_input(
+        "探したいカード名を入力してください（例：意志の力、bowmas）", "")
+    selected_stores = st.multiselect(
+        "調べる店舗（増やすほど時間がかかります）",
+        options=list(STORES.keys()),
+        default=DEFAULT_STORES,
+    )
+
+    st.markdown("### ⚙️ 詳細フィルター設定")
+    col_f1, col_f2, col_f3 = st.columns(3)
+
+    with col_f1:
+        st.markdown("**言語**")
+        lang_jp = st.checkbox("JP (日本語)", value=False)
+        lang_en = st.checkbox("EN (英語)", value=False)
+        lang_other = st.checkbox("OTHER", value=False)
+
+    with col_f2:
+        st.markdown("**レアリティ**")
+        rarity_mythic = st.checkbox("神話レア", value=False)
+        rarity_rare = st.checkbox("レア", value=False)
+        rarity_uncommon = st.checkbox("アンコモン", value=False)
+        rarity_common = st.checkbox("コモン", value=False)
+
+    with col_f3:
+        st.markdown("**加工・状態**")
+        foil = st.checkbox("Foilのみ", value=False)
+        normal = st.checkbox("通常のみ", value=False)
+        stock_only = st.checkbox("在庫ありのみ", value=True)
+
+    submit_button = st.form_submit_button(label="在庫を調べる", type="primary")
+
 if submit_button:
     if not card_query.strip():
         st.warning("カード名を入力してください。")
+    elif not selected_stores:
+        st.warning("店舗を1つ以上選んでください。")
     else:
-        encoded_keyword = urllib.parse.quote(card_query)
-        st.success(f"「{card_query}」の検索リンクを作成しました！")
-        
-        with st.expander("📌 現在適用されている検索条件の詳細", expanded=True):
-            conditions = []
-            if lang_jp: conditions.append("JP(日本語)")
-            if lang_en: conditions.append("EN(英語)")
-            if lang_other: conditions.append("OTHER")
-            if rarity_mythic: conditions.append("神話レア")
-            if rarity_rare: conditions.append("レア")
-            if rarity_uncommon: conditions.append("アンコモン")
-            if rarity_common: conditions.append("コモン")
-            if foil: conditions.append("Foil")
-            if normal: conditions.append("通常")
-            if stock_only: conditions.append("在庫ありのみ")
-            # 色の条件を追記
-            if color_w: conditions.append("白")
-            if color_u: conditions.append("青")
-            if color_b: conditions.append("黒")
-            if color_r: conditions.append("赤")
-            if color_g: conditions.append("緑")
-            
-            st.write(f"- **検索ワード**: {card_query}")
-            st.write(f"- **有効なフィルター**: {', '.join(conditions) if conditions else 'なし（デフォルト）'}")
+        query_str = build_branch_query(
+            card_query, lang_jp, lang_en, lang_other,
+            rarity_mythic, rarity_rare, rarity_uncommon, rarity_common,
+            stock_only,
+        )
 
-        st.write("### 🔗 店舗別 検索結果リンク")
-        
-        for store_name, base_url in STORES.items():
-            if store_name == "TC東京":
-                target_url = base_url + encoded_keyword
-            else:
-                query_str = build_branch_query(
-                    card_query, lang_jp, lang_en, lang_other, 
-                    rarity_mythic, rarity_rare, rarity_uncommon, rarity_common, 
-                    foil, normal, stock_only,
-                    color_w, color_u, color_b, color_r, color_g
-                )
-                target_url = f"{base_url}?{query_str}"
-            
-            col1, col2 = st.columns([1, 4])
-            with col1:
-                st.markdown(f"**{store_name}**")
-            with col2:
-                st.markdown(f"[🔍 {store_name} の検索結果を開く]({target_url})", unsafe_allow_html=True)
-            
-            st.divider()
+        rows = []
+        store_notes = []
+        progress = st.progress(0, text="取得中…")
 
-
-
-# ============================================================
-# ここから下を app.py の一番最後に貼り付ける（接続テスト用）
-# 既存のコードは変更しない。ページ下部に折りたたみが増える。
-# ============================================================
-
-def _connection_test():
-    import time
-    import requests
-    import re
-    from urllib.parse import quote_plus
-
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/131.0.0.0 Safari/537.36"
-        ),
-        "Accept-Language": "ja,en;q=0.9",
-    }
-    markers = ["cloudflare", "challenge-platform", "Just a moment",
-               "Attention Required", "captcha"]
-
-    def diagnose(label, resp, card_name):
-        text = resp.text or ""
-        m = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
-        title = m.group(1).strip()[:80] if m else "(titleなし)"
-        found = [x for x in markers if x.lower() in text.lower()]
-        ok = resp.status_code == 200 and card_name in text and "NM" in text
-        report = "\n".join([
-            f"[{label}]",
-            f"  status: {resp.status_code}",
-            f"  final_url: {resp.url}",
-            f"  html_length: {len(text)}",
-            f"  title: {title}",
-            f"  カード名を含む: {card_name in text}",
-            f"  'NM' を含む: {'NM' in text}",
-            f"  'SOLD OUT' を含む: {'SOLD OUT' in text}",
-            f"  bot対策らしき文字列: {found if found else 'なし'}",
-            f"  server header: {resp.headers.get('Server', '(なし)')}",
-        ])
-        return ok, report
-
-    with st.expander("🔌 接続テスト（支店サイト取得可否）"):
-        st.write("Streamlit Cloud のサーバーから支店サイトの検索結果HTMLを"
-                 "取得できるか3パターンで確認します。")
-        store = st.selectbox("店舗", ["akihabara", "chiba"], key="ct_store")
-        card = st.text_input("カード名", value="Swan Song", key="ct_card")
-
-        if st.button("テスト実行", key="ct_button"):
-            search_url = (f"https://shops.hareruyamtg.com/{store}"
-                          f"/products/search/result/?product={quote_plus(card)}")
-            top_url = f"https://shops.hareruyamtg.com/{store}/"
-            results, verdicts = [], {}
-
+        for i, store_name in enumerate(selected_stores):
+            base_url = STORES[store_name]
+            target_url = f"{base_url}?{query_str}"
+            progress.progress(
+                i / len(selected_stores),
+                text=f"{store_name} を取得中…（{i + 1}/{len(selected_stores)}）",
+            )
             try:
-                r = requests.get(search_url, timeout=20)
-                ok, report = diagnose("1. 素のrequests", r, card)
+                status, html = fetch_html(target_url)
+                if status != 200:
+                    store_notes.append(f"{store_name}: HTTP {status} で取得失敗")
+                else:
+                    products, total = parse_products(html, base_url)
+                    for p in products:
+                        if foil and not normal and p["Foil"] != "Foil":
+                            continue
+                        if normal and not foil and p["Foil"] == "Foil":
+                            continue
+                        if stock_only and p["NM在庫"] <= 0:
+                            continue
+                        rows.append({"店舗": store_name, **p})
+                    note = f"{store_name}: {len(products)}件取得"
+                    if total is not None and total > len(products):
+                        note += f"（検索結果は全{total}件・1ページ目のみ表示）"
+                    store_notes.append(note)
             except Exception as e:
-                ok, report = False, f"[1. 素のrequests]\n  例外: {type(e).__name__}: {e}"
-            verdicts["1"], _ = ok, results.append(report)
-            time.sleep(1)
+                store_notes.append(f"{store_name}: 取得エラー（{type(e).__name__}）")
+            time.sleep(0.3)
 
-            try:
-                r = requests.get(search_url, headers=headers, timeout=20)
-                ok, report = diagnose("2. ブラウザ風ヘッダー", r, card)
-            except Exception as e:
-                ok, report = False, f"[2. ブラウザ風ヘッダー]\n  例外: {type(e).__name__}: {e}"
-            verdicts["2"], _ = ok, results.append(report)
-            time.sleep(1)
+        progress.progress(1.0, text="完了")
+        time.sleep(0.5)
+        progress.empty()
 
-            try:
-                s = requests.Session()
-                s.headers.update(headers)
-                s.get(top_url, timeout=20)
-                time.sleep(1)
-                r = s.get(search_url, headers={"Referer": top_url}, timeout=20)
-                ok, report = diagnose("3. Session+トップ経由", r, card)
-            except Exception as e:
-                ok, report = False, f"[3. Session+トップ経由]\n  例外: {type(e).__name__}: {e}"
-            verdicts["3"], _ = ok, results.append(report)
+        if rows:
+            rows.sort(key=lambda r: (r["価格"] is None, r["価格"] or 0))
+            st.success(f"「{card_query}」の在庫 {len(rows)}件（価格順）")
+            st.dataframe(
+                rows,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "価格": st.column_config.NumberColumn("価格", format="¥%d"),
+                    "詳細": st.column_config.LinkColumn("詳細", display_text="開く"),
+                },
+            )
+            st.caption("在庫はNM（Near Mint）の数のみ。NM以外の状態は詳細ページで確認してください。")
+        else:
+            st.info("条件に合う在庫が見つかりませんでした。")
 
-            if any(verdicts.values()):
-                passed = ", ".join(k for k, v in verdicts.items() if v)
-                st.success(f"取得成功パターン: {passed}。"
-                           "サーバー経由の一覧表示が実装できます。")
-            else:
-                st.error("全パターン失敗。サーバー経由は弾かれている可能性が高いです。")
-            st.code("\n\n".join(results), language="text")
-            st.caption("上の結果をコピーして送ってください（スクリーンショットでも可）。")
+        with st.expander("店舗別の取得状況・検索ページへのリンク"):
+            for store_name in selected_stores:
+                target_url = f"{STORES[store_name]}?{query_str}"
+                st.markdown(f"- [{store_name} の検索結果を開く]({target_url})")
+            st.write(" / ".join(store_notes))
 
-
-_connection_test()
-
+        tc_url = ("https://www.hareruyamtg.com/ja/products/search"
+                  f"?suggest_type=all&product={urllib.parse.quote(card_query)}")
+        st.markdown(f"TC東京（通販）はこちら: [検索結果を開く]({tc_url})")
