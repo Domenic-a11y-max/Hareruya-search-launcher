@@ -1,7 +1,8 @@
-# 晴れる屋 複数店舗 横断検索ランチャー v3（入力予測＋店舗プリセット）
+# 晴れる屋 複数店舗 横断検索ランチャー v4（本家風UI＋TC東京フィルター付きリンク）
 # 支店サイトの検索結果をサーバー側で取得し、価格・在庫を一覧表示する。
 # TC東京（通販）は別サイトのためリンク生成のみ。
 
+import html as html_lib
 import re
 import time
 import urllib.parse
@@ -121,6 +122,12 @@ def parse_products(html, base_url):
         if not card_text:
             continue
         seen.add(detail_url)
+        img_tag = node.find("img")
+        img_src = ""
+        if img_tag is not None:
+            img_src = img_tag.get("data-src") or img_tag.get("src") or ""
+            if img_src:
+                img_src = urljoin(base_url, img_src)
 
         price_m = re.search(r"[¥￥]\s*([\d,]+)", card_text)
         stock_m = re.search(r"NM\s*[:：]\s*(\d+)", card_text)
@@ -136,6 +143,7 @@ def parse_products(html, base_url):
             "価格": int(price_m.group(1).replace(",", "")) if price_m else None,
             "NM在庫": int(stock_m.group(1)) if stock_m else 0,
             "詳細": detail_url,
+            "画像": img_src,
         })
 
     total_m = re.search(r"商品数\s*[:：]\s*(\d+)", soup.get_text(" ", strip=True))
@@ -181,6 +189,17 @@ def suggest_card_names(term):
                 timeout=10,
             )
             names = resp.json().get("data", []) if resp.status_code == 200 else []
+            if not names:
+                fuzzy = requests.get(
+                    "https://api.scryfall.com/cards/named",
+                    params={"fuzzy": term},
+                    headers=SCRYFALL_HEADERS,
+                    timeout=10,
+                )
+                if fuzzy.status_code == 200:
+                    fname = fuzzy.json().get("name", "")
+                    if fname:
+                        options.append((f"もしかして: {fname}", fname))
             for name in names:
                 if name.lower() not in seen:
                     seen.add(name.lower())
@@ -212,9 +231,40 @@ def suggest_card_names(term):
     return options
 
 
-st.title("🃏 晴れる屋 複数店舗 横断検索ランチャー")
-st.write("カード名を指定して、支店の在庫・価格をこのページで一覧表示します。"
-         "TC東京（通販）は別サイトのためリンクのみ生成します。")
+st.markdown(
+    """
+    <style>
+    .hareruya-header {
+        background: #e60012; color: #fff; padding: 14px 20px;
+        border-radius: 6px; margin-bottom: 16px;
+    }
+    .hareruya-header .title { font-size: 28px; font-weight: 800; letter-spacing: 1px; }
+    .hareruya-header .subtitle { font-size: 13px; opacity: .92; margin-top: 2px; }
+    .product-card {
+        background: #f2f2f2; border-radius: 6px; padding: 10px;
+        margin-bottom: 14px; min-height: 340px;
+    }
+    .product-card img { width: 100%; border-radius: 8px; }
+    .product-card .pname { font-size: 13px; font-weight: 700; margin: 8px 0 4px; }
+    .product-card .pstore {
+        display: inline-block; background: #333; color: #fff;
+        font-size: 11px; padding: 1px 7px; border-radius: 3px;
+    }
+    .product-card .pprice { font-size: 20px; font-weight: 800; margin-top: 4px; }
+    .product-card .pstock { font-size: 13px; }
+    .product-card .soldout {
+        display: inline-block; border: 2px solid #e60012; color: #e60012;
+        font-weight: 800; padding: 2px 14px; border-radius: 4px; margin-top: 6px;
+    }
+    .product-card a { color: #e60012; font-weight: 700; text-decoration: none; }
+    </style>
+    <div class="hareruya-header">
+      <div class="title">HARERUYA 支店在庫 横断検索</div>
+      <div class="subtitle">カード名を指定して、支店の在庫・価格をこのページで一覧表示します。TC東京（通販）はフィルター付きリンクを生成します。</div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
 st.markdown("### 🔍 検索条件")
 if st_searchbox is not None:
@@ -267,6 +317,7 @@ with col_f3:
     normal = st.checkbox("通常のみ", value=False)
     stock_only = st.checkbox("在庫ありのみ", value=True)
 
+view_mode = st.radio("表示形式", ["グリッド", "表"], horizontal=True)
 submit_button = st.button("在庫を調べる", type="primary")
 
 
@@ -322,15 +373,44 @@ if submit_button:
         if rows:
             rows.sort(key=lambda r: (r["価格"] is None, r["価格"] or 0))
             st.success(f"「{card_query}」の在庫 {len(rows)}件（価格順）")
-            st.dataframe(
-                rows,
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "価格": st.column_config.NumberColumn("価格", format="¥%d"),
-                    "詳細": st.column_config.LinkColumn("詳細", display_text="開く"),
-                },
-            )
+            if view_mode == "グリッド":
+                cols = st.columns(4)
+                for idx, r in enumerate(rows):
+                    esc = html_lib.escape
+                    lang_foil = " ".join(
+                        x for x in [f"【{r['言語']}】" if r["言語"] else "",
+                                    "【Foil】" if r["Foil"] else ""] if x)
+                    title = f"{lang_foil}《{r['カード名']}》[{r['セット']}]"
+                    price = f"¥{r['価格']:,}" if r["価格"] is not None else "価格不明"
+                    stock_html = (
+                        f'<div class="pstock">NM :{r["NM在庫"]}</div>'
+                        if r["NM在庫"] > 0
+                        else '<div class="pstock">NM :0</div><div class="soldout">SOLD OUT</div>'
+                    )
+                    img_html = (f'<img src="{esc(r["画像"], quote=True)}">'
+                                if r.get("画像") else "")
+                    with cols[idx % 4]:
+                        st.markdown(
+                            f'<div class="product-card">{img_html}'
+                            f'<div class="pname">{esc(title)}</div>'
+                            f'<span class="pstore">{esc(r["店舗"])}</span>'
+                            f'<div class="pprice">{price}</div>'
+                            f'{stock_html}'
+                            f'<div style="margin-top:6px"><a href="{esc(r["詳細"], quote=True)}" target="_blank">詳細を開く</a></div>'
+                            f'</div>',
+                            unsafe_allow_html=True,
+                        )
+            else:
+                table_rows = [{k: v for k, v in r.items() if k != "画像"} for r in rows]
+                st.dataframe(
+                    table_rows,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "価格": st.column_config.NumberColumn("価格", format="¥%d"),
+                        "詳細": st.column_config.LinkColumn("詳細", display_text="開く"),
+                    },
+                )
             st.caption("在庫はNM（Near Mint）の数のみ。NM以外の状態は詳細ページで確認してください。")
         else:
             st.info("条件に合う在庫が見つかりませんでした。")
@@ -341,6 +421,26 @@ if submit_button:
                 st.markdown(f"- [{store_name} の検索結果を開く]({target_url})")
             st.write(" / ".join(store_notes))
 
-        tc_url = ("https://www.hareruyamtg.com/ja/products/search"
-                  f"?suggest_type=all&product={urllib.parse.quote(card_query)}")
-        st.markdown(f"TC東京（通販）はこちら: [検索結果を開く]({tc_url})")
+        tc_params = [f"product={urllib.parse.quote(card_query)}"]
+        if lang_jp:
+            tc_params.append("language%5B%5D=1")
+        if lang_en:
+            tc_params.append("language%5B%5D=2")
+        if lang_other:
+            tc_params.append("language%5B%5D=100")
+        if foil and not normal:
+            tc_params.append("foilFlg%5B%5D=1")
+        if normal and not foil:
+            tc_params.append("foilFlg%5B%5D=0")
+        if rarity_mythic:
+            tc_params.append("rarity%5B%5D=4")
+        if rarity_rare:
+            tc_params.append("rarity%5B%5D=3")
+        if rarity_uncommon:
+            tc_params.append("rarity%5B%5D=2")
+        if rarity_common:
+            tc_params.append("rarity%5B%5D=1")
+        if stock_only:
+            tc_params.append("stock=1")
+        tc_url = "https://www.hareruyamtg.com/ja/products/search?" + "&".join(tc_params)
+        st.markdown(f"TC東京（通販）はこちら（フィルター適用済み）: [検索結果を開く]({tc_url})")
