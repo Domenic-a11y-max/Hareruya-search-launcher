@@ -165,3 +165,96 @@ if submit_button:
                 st.markdown(f"[🔍 {store_name} の検索結果を開く]({target_url})", unsafe_allow_html=True)
             
             st.divider()
+
+
+
+# ============================================================
+# ここから下を app.py の一番最後に貼り付ける（接続テスト用）
+# 既存のコードは変更しない。ページ下部に折りたたみが増える。
+# ============================================================
+
+def _connection_test():
+    import re
+    from urllib.parse import quote_plus
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "ja,en;q=0.9",
+    }
+    markers = ["cloudflare", "challenge-platform", "Just a moment",
+               "Attention Required", "captcha"]
+
+    def diagnose(label, resp, card_name):
+        text = resp.text or ""
+        m = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
+        title = m.group(1).strip()[:80] if m else "(titleなし)"
+        found = [x for x in markers if x.lower() in text.lower()]
+        ok = resp.status_code == 200 and card_name in text and "NM" in text
+        report = "\n".join([
+            f"[{label}]",
+            f"  status: {resp.status_code}",
+            f"  final_url: {resp.url}",
+            f"  html_length: {len(text)}",
+            f"  title: {title}",
+            f"  カード名を含む: {card_name in text}",
+            f"  'NM' を含む: {'NM' in text}",
+            f"  'SOLD OUT' を含む: {'SOLD OUT' in text}",
+            f"  bot対策らしき文字列: {found if found else 'なし'}",
+            f"  server header: {resp.headers.get('Server', '(なし)')}",
+        ])
+        return ok, report
+
+    with st.expander("🔌 接続テスト（支店サイト取得可否）"):
+        st.write("Streamlit Cloud のサーバーから支店サイトの検索結果HTMLを"
+                 "取得できるか3パターンで確認します。")
+        store = st.selectbox("店舗", ["akihabara", "chiba"], key="ct_store")
+        card = st.text_input("カード名", value="Swan Song", key="ct_card")
+
+        if st.button("テスト実行", key="ct_button"):
+            search_url = (f"https://shops.hareruyamtg.com/{store}"
+                          f"/products/search/result/?product={quote_plus(card)}")
+            top_url = f"https://shops.hareruyamtg.com/{store}/"
+            results, verdicts = [], {}
+
+            try:
+                r = requests.get(search_url, timeout=20)
+                ok, report = diagnose("1. 素のrequests", r, card)
+            except Exception as e:
+                ok, report = False, f"[1. 素のrequests]\n  例外: {type(e).__name__}: {e}"
+            verdicts["1"], _ = ok, results.append(report)
+            time.sleep(1)
+
+            try:
+                r = requests.get(search_url, headers=headers, timeout=20)
+                ok, report = diagnose("2. ブラウザ風ヘッダー", r, card)
+            except Exception as e:
+                ok, report = False, f"[2. ブラウザ風ヘッダー]\n  例外: {type(e).__name__}: {e}"
+            verdicts["2"], _ = ok, results.append(report)
+            time.sleep(1)
+
+            try:
+                s = requests.Session()
+                s.headers.update(headers)
+                s.get(top_url, timeout=20)
+                time.sleep(1)
+                r = s.get(search_url, headers={"Referer": top_url}, timeout=20)
+                ok, report = diagnose("3. Session+トップ経由", r, card)
+            except Exception as e:
+                ok, report = False, f"[3. Session+トップ経由]\n  例外: {type(e).__name__}: {e}"
+            verdicts["3"], _ = ok, results.append(report)
+
+            if any(verdicts.values()):
+                passed = ", ".join(k for k, v in verdicts.items() if v)
+                st.success(f"取得成功パターン: {passed}。"
+                           "サーバー経由の一覧表示が実装できます。")
+            else:
+                st.error("全パターン失敗。サーバー経由は弾かれている可能性が高いです。")
+            st.code("\n\n".join(results), language="text")
+            st.caption("上の結果をコピーして送ってください（スクリーンショットでも可）。")
+
+
+_connection_test()
